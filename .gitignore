@@ -1,0 +1,41 @@
+# ============================================================================
+# FU-LostPass .gitignore
+#
+# Philosophy:
+#   - Encrypted vault files (vault/<site>/<account>.gpg) ARE tracked so you
+#     can fork this repo and back up your encrypted vault over SSH.
+#   - Everything else that is local-only, plaintext, temporary, or cached is
+#     strictly ignored so secrets and personal settings never get committed.
+# ============================================================================
+
+# Local configuration (contains your chosen mode and optional GPG email/key ID)
+config.local.json
+
+# Never commit plaintext notes, exports, or temporary files
+*.txt
+*.plain
+*.tmp
+*.bak
+*.swp
+*~
+.env
+.env.*
+
+# Never commit stray unencrypted files inside vault/ (only .gpg and .gitkeep)
+vault/*
+!vault/.gitkeep
+!vault/*/
+vault/*/*
+!vault/*/*.gpg
+
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Editor / OS clutter
+.DS_Store
+.vscode/
+.idea/

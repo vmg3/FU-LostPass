@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FU-LostPass — Local GPG Password Vault</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- ========================================================================
+       SECTION 1: TOP NAVIGATION BAR
+       Shows app status, active GPG mode, and quick actions (New, Generator,
+       Git Backup, Setup, Lock, Quit Server).
+       ======================================================================== -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo" aria-hidden="true">&#128274;</span>
+      <div>
+        <h1>FU-LostPass</h1>
+        <span id="modeBadge" class="badge">Loading…</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions" id="topbarActions">
+      <button id="btnNewEntry" class="btn primary" type="button" disabled>+ New Entry</button>
+      <button id="btnOpenGen" class="btn" type="button" disabled>Generator</button>
+      <button id="btnOpenGit" class="btn" type="button" disabled>Git Backup</button>
+      <button id="btnOpenSetup" class="btn" type="button" disabled>Setup / GPG</button>
+      <button id="btnLock" class="btn" type="button" disabled title="Clear cached passphrases">Lock</button>
+      <button id="btnQuit" class="btn danger" type="button" disabled title="Lock vault, stop server, and release port">Quit Server</button>
+    </div>
+  </header>
+
+  <!-- Floating toast notification bar -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- ========================================================================
+       SECTION 2: UNAUTHENTICATED NOTICE (If opened without launch token)
+       ======================================================================== -->
+  <main id="viewAuthError" class="center-view hidden">
+    <section class="card narrow">
+      <h2>Session Token Required</h2>
+      <p>
+        For your protection, FU-LostPass only accepts requests from the
+        tokenized localhost URL printed in your terminal when you launched
+        <code>./fu-lostpass</code>.
+      </p>
+      <p class="muted">
+        Open that exact URL from your terminal (or restart <code>./fu-lostpass</code>)
+        to connect.
+      </p>
+    </section>
+  </main>
+
+  <!-- ========================================================================
+       SECTION 3: GUIDED FIRST-RUN SETUP WIZARD
+       Talks the user step-by-step through picking GPG Keypair (Recommended)
+       or Symmetric AES-256 Passphrase mode, and explains what happens under
+       the hood.
+       ======================================================================== -->
+  <main id="viewSetup" class="center-view hidden">
+    <section class="card setup-card">
+      <div class="setup-header">
+        <h2>Welcome to FU-LostPass — Setup</h2>
+        <button id="btnCancelSetup" class="btn ghost hidden" type="button">Back to Vault</button>
+      </div>
+
+      <p class="lead">
+        FU-LostPass keeps every login inside its own GPG-encrypted file under
+        <code>vault/&lt;site&gt;/&lt;account&gt;.gpg</code>. Plaintext never touches
+        disk, and there is no password recovery — if you forget your MasterKey,
+        delete the vault and start fresh.
+      </p>
+
+      <div id="gpgStatusBox" class="info-box"></div>
+
+      <!-- Mode Selector Cards -->
+      <div class="mode-grid">
+        <label class="mode-option" id="cardModeKeypair">
+          <input type="radio" name="setupMode" value="keypair" checked />
+          <div class="mode-body">
+            <div class="mode-title">
+              <strong>1. GPG Keypair</strong>
+              <span class="pill recommended">Recommended</span>
+            </div>
+            <p>
+              Encrypts each entry to your personal GnuPG key. GPG's own
+              <code>pinentry</code> dialog asks for your MasterKey passphrase
+              when decrypting, and your key never leaves your local keyring.
+            </p>
+          </div>
+        </label>
+
+        <label class="mode-option" id="cardModeSymmetric">
+          <input type="radio" name="setupMode" value="symmetric" />
+          <div class="mode-body">
+            <div class="mode-title">
+              <strong>2. Symmetric Passphrase (AES-256)</strong>
+              <span class="pill">No Key Setup</span>
+            </div>
+            <p>
+              No GPG keypair required. You type a master passphrase (10+
+              characters) once per session; it stays in RAM only and encrypts
+              each file with GPG AES-256 + SHA-512 S2K.
+            </p>
+          </div>
+        </label>
+      </div>
+
+      <!-- Panel A: Keypair Setup Walkthrough -->
+      <div id="panelSetupKeypair" class="setup-panel">
+        <h3>Step 1: Pick or Create Your GPG Key</h3>
+        <div class="field-row">
+          <label for="gpgKeySelect">Detected local GPG secret keys</label>
+          <div class="inline-controls">
+            <select id="gpgKeySelect"></select>
+            <button id="btnRescanKeys" class="btn" type="button">Re-scan Keys</button>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <label for="gpgManualRecipient">Or enter a GPG key email / fingerprint manually</label>
+          <input
+            id="gpgManualRecipient"
+            type="text"
+            placeholder="Optional: only needed if you don't pick from the list above"
+            autocomplete="off"
+          />
+        </div>
+
+        <details id="gpgHelpDetails" class="help-details">
+          <summary>Need to create a GPG key? Click for the 1-minute walkthrough</summary>
+          <ol class="walkthrough">
+            <li>Open a terminal and run: <code>gpg --full-generate-key</code></li>
+            <li>Choose default key type (<strong>ECC sign and encrypt</strong> or <strong>RSA and RSA</strong>).</li>
+            <li>Pick key expiration (e.g. <code>0</code> for does not expire, or set a reminder).</li>
+            <li>Enter your name and email, then confirm with <code>O</code> (Okay).</li>
+            <li>
+              Enter a strong <strong>MasterKey passphrase (10+ characters)</strong> and
+              commit it to memory — there is no reset button.
+            </li>
+            <li>Come back here and click <strong>Re-scan Keys</strong> above.</li>
+          </ol>
+          <p class="muted small">
+            What gets saved locally? Only your chosen key fingerprint/email is
+            written to <code>config.local.json</code> (which is gitignored so it
+            never gets pushed to GitHub).
+          </p>
+        </details>
+      </div>
+
+      <!-- Panel B: Symmetric Passphrase Setup Walkthrough -->
+      <div id="panelSetupSymmetric" class="setup-panel hidden">
+        <h3>Step 1: Choose Your Master Passphrase</h3>
+        <p class="muted">
+          Must be at least <strong>10 characters</strong>. Your passphrase is
+          <strong>never saved to disk</strong> — it is held in RAM until you
+          click <em>Lock</em> or <em>Quit Server</em>.
+        </p>
+
+        <div class="field-row">
+          <label for="symSetupPass">Master Passphrase (10+ characters)</label>
+          <input
+            id="symSetupPass"
+            type="password"
+            minlength="10"
+            placeholder="Enter a strong 10+ character passphrase"
+            autocomplete="new-password"
+          />
+        </div>
+
+        <div class="field-row">
+          <label for="symSetupPassConfirm">Confirm Master Passphrase</label>
+          <input
+            id="symSetupPassConfirm"
+            type="password"
+            minlength="10"
+            placeholder="Type it again to be sure"
+            autocomplete="new-password"
+          />
+        </div>
+
+        <div id="symStrengthHint" class="muted small"></div>
+      </div>
+
+      <div id="setupError" class="error-banner hidden"></div>
+
+      <div class="setup-footer">
+        <span class="muted small">
+          Everything runs locally on <code>127.0.0.1</code> — zero cloud, zero telemetry.
+        </span>
+        <button id="btnSaveSetup" class="btn primary" type="button">
+          Save Setup &amp; Open Vault
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <!-- ========================================================================
+       SECTION 4: SYMMETRIC UNLOCK SCREEN
+       Shown when using Symmetric AES-256 mode and the session is locked.
+       ======================================================================== -->
+  <main id="viewUnlock" class="center-view hidden">
+    <section class="card narrow">
+      <h2>Unlock Your Vault</h2>
+      <p class="muted">
+        Enter your master passphrase (10+ characters) to unlock this session.
+        It stays in memory only and is wiped when you lock or quit.
+      </p>
+      <form id="unlockForm">
+        <div class="field-row">
+          <label for="unlockPass">Master Passphrase</label>
+          <input
+            id="unlockPass"
+            type="password"
+            minlength="10"
+            required
+            placeholder="Enter your master passphrase"
+            autocomplete="current-password"
+          />
+        </div>
+        <div id="unlockError" class="error-banner hidden"></div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">Unlock Vault</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <!-- ========================================================================
+       SECTION 5: MAIN VAULT WORKSPACE (2-Pane: Search/Site Tree + Editor)
+       ======================================================================== -->
+  <main id="viewVault" class="workspace hidden">
+    <!-- Left Pane: Search / Filter (grep) + Site Folders -->
+    <aside class="sidebar">
+      <div class="search-box">
+        <input
+          id="searchInput"
+          type="search"
+          placeholder="Filter sites / accounts… (press /)"
+          autocomplete="off"
+        />
+        <label class="regex-toggle" title="Use Python regex (grep-style matching)">
+          <input id="searchRegex" type="checkbox" />
+          <span>grep (regex)</span>
+        </label>
+      </div>
+      <div id="searchMeta" class="search-meta">0 entries</div>
+      <div id="searchRegexError" class="error-banner hidden"></div>
+
+      <div id="entryList" class="entry-list" role="list"></div>
+    </aside>
+
+    <!-- Right Pane: Empty State OR Entry Viewer / Editor -->
+    <section class="detail-pane">
+      <!-- Shown when no entry is selected -->
+      <div id="emptyState" class="empty-state">
+        <h2>Your Local GPG Vault</h2>
+        <p class="muted">
+          Select an entry on the left to decrypt it on demand, or click
+          <strong>+ New Entry</strong> to save a site login.
+        </p>
+        <div class="tip-grid">
+          <div class="tip">
+            <strong>Folder Layout</strong>
+            <span><code>vault/&lt;site&gt;/&lt;account&gt;.gpg</code></span>
+          </div>
+          <div class="tip">
+            <strong>No Plaintext on Disk</strong>
+            <span>Data pipes directly between memory and <code>gpg</code>.</span>
+          </div>
+          <div class="tip">
+            <strong>Clean Exit</strong>
+            <span>Click <em>Quit Server</em> or press <code>Ctrl+C</code> to release the port.</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Entry Viewer / Editor Form -->
+      <form id="entryForm" class="entry-form hidden" autocomplete="off">
+        <div class="entry-header">
+          <div>
+            <h2 id="editorHeading">New Entry</h2>
+            <code id="editorPath" class="path-label">vault/&lt;site&gt;/&lt;account&gt;.gpg</code>
+          </div>
+          <div class="entry-header-actions">
+            <button id="btnDeleteEntry" class="btn danger hidden" type="button">Delete</button>
+            <button id="btnSaveEntry" class="btn primary" type="submit">Save &amp; Encrypt</button>
+          </div>
+        </div>
+
+        <div id="editorError" class="error-banner hidden"></div>
+
+        <div class="form-grid">
+          <div class="field-row">
+            <label for="fieldSite">Site Name *</label>
+            <input id="fieldSite" type="text" required placeholder="e.g. GitHub, ProtonMail, Bank" />
+          </div>
+
+          <div class="field-row">
+            <label for="fieldAccount">Account Label</label>
+            <input id="fieldAccount" type="text" placeholder="e.g. personal, work (defaults to username or 'default')" />
+          </div>
+
+          <div class="field-row full">
+            <label for="fieldUrl">Site URL (optional)</label>
+            <div class="input-with-actions">
+              <input id="fieldUrl" type="text" placeholder="https://example.com" />
+              <button class="btn small copy-btn" type="button" data-copy="fieldUrl">Copy</button>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label for="fieldEmail">Email</label>
+            <div class="input-with-actions">
+              <input id="fieldEmail" type="text" placeholder="you@example.com" />
+              <button class="btn small copy-btn" type="button" data-copy="fieldEmail">Copy</button>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label for="fieldUsername">Username</label>
+            <div class="input-with-actions">
+              <input id="fieldUsername" type="text" placeholder="username" />
+              <button class="btn small copy-btn" type="button" data-copy="fieldUsername">Copy</button>
+            </div>
+          </div>
+
+          <div class="field-row full">
+            <label for="fieldPassword">Password</label>
+            <div class="input-with-actions">
+              <input id="fieldPassword" type="password" placeholder="Click Generate or type a password" />
+              <button id="btnTogglePass" class="btn small" type="button">Show</button>
+              <button id="btnInlineGen" class="btn small" type="button">Generate</button>
+              <button class="btn small copy-btn" type="button" data-copy="fieldPassword">Copy</button>
+            </div>
+          </div>
+
+          <div class="field-row full">
+            <label for="fieldNotes">Notes (optional)</label>
+            <textarea id="fieldNotes" rows="5" placeholder="Recovery hints, security questions, PINs, extra notes…"></textarea>
+          </div>
+        </div>
+
+        <div class="entry-footer">
+          <span id="editorTimestamps" class="muted small"></span>
+          <span class="muted small">Shortcut: <code>Ctrl+S</code> to save</span>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <!-- ========================================================================
+       SECTION 6: PASSWORD GENERATOR MODAL
+       ======================================================================== -->
+  <div id="modalGenerator" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="genTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="genTitle">Password Generator</h3>
+        <button class="btn ghost small modal-close" data-close="modalGenerator" type="button">&times;</button>
+      </div>
+
+      <div class="gen-output-row">
+        <input id="genOutput" type="text" readonly class="mono" />
+        <button id="btnGenCopy" class="btn small" type="button">Copy</button>
+      </div>
+      <div id="genEntropy" class="muted small"></div>
+
+      <div class="field-row">
+        <label for="genLength">Length: <strong id="genLengthVal">20</strong></label>
+        <input id="genLength" type="range" min="10" max="64" value="20" />
+      </div>
+
+      <div class="checkbox-grid">
+        <label><input id="genUpper" type="checkbox" checked /> Uppercase (A-Z)</label>
+        <label><input id="genLower" type="checkbox" checked /> Lowercase (a-z)</label>
+        <label><input id="genDigits" type="checkbox" checked /> Digits (0-9)</label>
+        <label><input id="genSymbols" type="checkbox" checked /> Symbols (!@#$…)</label>
+        <label class="full"><input id="genNoAmbiguous" type="checkbox" /> Exclude ambiguous (O, 0, I, l, 1, |)</label>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btnGenRefresh" class="btn" type="button">Regenerate</button>
+        <button id="btnGenApply" class="btn primary hidden" type="button">Use in Open Entry</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       SECTION 7: GIT SSH BACKUP MODAL
+       ======================================================================== -->
+  <div id="modalGit" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="gitTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="gitTitle">Git SSH Vault Backup</h3>
+        <button class="btn ghost small modal-close" data-close="modalGit" type="button">&times;</button>
+      </div>
+
+      <p class="muted small">
+        Only encrypted files inside <code>vault/</code> are staged and pushed.
+        Your local config (<code>config.local.json</code>) is gitignored and never uploaded.
+      </p>
+
+      <div id="gitStatusDetails" class="info-box">Checking git status…</div>
+
+      <div class="field-row">
+        <label for="gitCommitMsg">Commit Message (optional)</label>
+        <input id="gitCommitMsg" type="text" placeholder="Leave blank for automatic UTC timestamp" />
+      </div>
+
+      <pre id="gitLogOutput" class="log-box hidden"></pre>
+      <div id="gitError" class="error-banner hidden"></div>
+
+      <details class="help-details">
+        <summary>How to link your GitHub SSH fork (one-time setup)</summary>
+        <ol class="walkthrough">
+          <li>Create or fork a <strong>private</strong> repo on GitHub.</li>
+          <li>Set up SSH keys on Linux: <code>ssh-keygen -t ed25519</code> and add <code>~/.ssh/id_ed25519.pub</code> to GitHub.</li>
+          <li>Point this folder at your fork: <code>git remote add origin git@github.com:&lt;you&gt;/FU-LostPass.git</code></li>
+          <li>Click <strong>Commit &amp; Push Vault</strong> below whenever you want a backup.</li>
+        </ol>
+      </details>
+
+      <div class="modal-footer">
+        <button id="btnGitRefresh" class="btn" type="button">Refresh Status</button>
+        <button id="btnGitBackup" class="btn primary" type="button">Commit &amp; Push Vault</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       SECTION 8: SERVER STOPPED OVERLAY
+       Replaces the UI cleanly when the user clicks "Quit Server".
+       ======================================================================== -->
+  <main id="viewShutdown" class="center-view hidden">
+    <section class="card narrow">
+      <h2>Vault Locked &amp; Server Stopped</h2>
+      <p>
+        In-memory secrets have been cleared, the local HTTP server has shut down,
+        and the port has been released.
+      </p>
+      <p class="muted">You can safely close this browser tab.</p>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

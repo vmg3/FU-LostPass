@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# ============================================================================
+# FU-LostPass — Linux Launcher Script
+#
+# Purpose:
+#   1. Verify required tools (python3 and gpg) are installed.
+#   2. Resolve this script's folder so it works from any working directory.
+#   3. Replace this shell with Python via `exec` so there is only ONE process
+#      to cleanly stop when you press Ctrl+C or click "Quit Server".
+# ============================================================================
+
+set -euo pipefail
+
+# --- SECTION 1: RESOLVE PROJECT DIRECTORY -----------------------------------
+# Works even if invoked through a symlink or from another folder.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+
+# --- SECTION 2: CHECK REQUIRED DEPENDENCIES ---------------------------------
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 is not installed." >&2
+  echo "Install it via your Linux package manager (e.g. sudo apt install python3)." >&2
+  exit 1
+fi
+
+if ! command -v gpg >/dev/null 2>&1; then
+  echo "Error: gpg (GnuPG) is not installed." >&2
+  echo "Install it via your Linux package manager (e.g. sudo apt install gnupg)." >&2
+  exit 1
+fi
+
+# --- SECTION 3: LAUNCH PYTHON SERVER (SINGLE PROCESS VIA EXEC) --------------
+# Using `exec` replaces this bash shell with python3 directly — no leftover
+# wrapper process when the server shuts down.
+exec python3 "$SCRIPT_DIR/fu_lostpass.py" "$@"
