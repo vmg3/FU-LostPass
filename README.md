@@ -13,7 +13,14 @@ Fork the repo and you have a home. No browser extensions, no auto-fill spyware, 
 - **Minimal & zero-dependency:** Pure Python 3 standard library + vanilla HTML/CSS/JS + your system `gpg` binary (and optional `git`).
 - **Two GPG encryption modes (guided setup included):**
   1. **GPG Keypair (Recommended):** Encrypts each entry to your personal GnuPG key (`gpg --full-generate-key`). GPG's native `pinentry` / `gpg-agent` handles unlocking.
-  2. **Symmetric Passphrase (AES-256):** No GPG key setup needed — enter a master passphrase (minimum **10 characters**) once per session. Kept in RAM only and wiped on Lock or Quit.
+  2. **Symmetric Passphrase (AES-256):** No GPG key setup needed — enter a master passphrase (minimum **10 characters**) once per session. Kept in RAM only and dropped from the app on Lock or Quit. Honest limit: Python strings cannot be zeroed, so this means "no longer reachable and no longer cached by gpg-agent", not "bytes scrubbed from RAM".
+- **Lock actually locks:** Lock/Quit sends `RELOADAGENT` to `gpg-agent` — the command that clears the cached passphrase (a config reload does not, and the agent otherwise keeps a key usable for its default 10 min / 2 h window). Symmetric mode additionally runs with `--no-symkey-cache` as belt-and-braces.
+- **No invisible prompts:** A local web server has no terminal, so a cold key would otherwise hang on a pinentry nobody can see. Reads now use the agent cache first and fail immediately with the exact command to prime it. If a graphical pinentry is configured, it is used instead:
+  ```bash
+  gpg -d vault/<site>/<account>.gpg >/dev/null   # prime once per session
+  # or, to allow dialogs, add to ~/.gnupg/gpg-agent.conf:
+  #   pinentry-program /usr/bin/pinentry-gnome3
+  ```
 - **Simple, transparent vault layout:**
   ```text
   vault/
@@ -26,7 +33,7 @@ Fork the repo and you have a home. No browser extensions, no auto-fill spyware, 
   One folder per site, supporting multiple accounts per site. Every entry holds **Site, Account, URL, Email, Username, Password, and optional Notes** inside its own `.gpg` file.
 - **Fast search & `grep` (regex) filter:** Searches site folders and account labels instantly without decrypting anything until you click an entry.
 - **Built-in password generator:** Cryptographically secure (`python3` `secrets` module) with length slider (10–64), character toggles, and entropy readout.
-- **Clean exit & port release:** Clicking **Quit Server** (or pressing `Ctrl+C`) clears in-memory secrets, reloads `gpg-agent`, closes the socket immediately, releases the port, and exits cleanly with zero stray processes.
+- **Clean exit & port release:** Clicking **Quit Server** (or pressing `Ctrl+C`) drops in-memory secrets, clears `gpg-agent`'s cached passphrase (`RELOADAGENT`), closes the socket immediately, releases the port, and exits cleanly with zero stray processes.
 - **Optional GitHub SSH backup:** One-click **Git Backup** commits *only* encrypted `vault/` files and pushes over SSH to your private fork.
 - **Built to be read and tweaked:** Every source file (`fu_lostpass.py`, `fu-lostpass`, `web/index.html`, `web/style.css`, `web/app.js`) is organized into clearly numbered sections with plain-English comments so you can inspect every line and verify nothing untoward is going on.
 

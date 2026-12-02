@@ -546,6 +546,32 @@ async function handleDeleteEntry() {
   }
 }
 
+// Clipboard hygiene: a copied password should not sit in the clipboard (and any
+// clipboard manager) after you walk away. We re-read before clearing so a value
+// you copied afterwards is never clobbered. If the browser refuses clipboard
+// reads, we leave it alone rather than risk trashing something else.
+const CLIPBOARD_CLEAR_MS = 25000;
+let clipboardClearTimer = null;
+
+function scheduleClipboardClear(text) {
+  if (clipboardClearTimer) {
+    clearTimeout(clipboardClearTimer);
+    clipboardClearTimer = null;
+  }
+  clipboardClearTimer = setTimeout(async () => {
+    clipboardClearTimer = null;
+    try {
+      const current = await navigator.clipboard.readText();
+      if (current === text) {
+        await navigator.clipboard.writeText("");
+        showToast("Clipboard cleared");
+      }
+    } catch (_) {
+      // readText needs permission/focus — silently skip rather than overwrite.
+    }
+  }, CLIPBOARD_CLEAR_MS);
+}
+
 async function copyText(text, label = "Value") {
   if (!text) {
     showToast(`Nothing to copy`);
@@ -553,6 +579,7 @@ async function copyText(text, label = "Value") {
   }
   try {
     await navigator.clipboard.writeText(text);
+    scheduleClipboardClear(text);
     showToast(`${label} copied to clipboard`);
   } catch (_) {
     // Fallback if clipboard API is restricted
@@ -562,6 +589,7 @@ async function copyText(text, label = "Value") {
     tmp.select();
     document.execCommand("copy");
     tmp.remove();
+    scheduleClipboardClear(text);
     showToast(`${label} copied`);
   }
 }

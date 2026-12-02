@@ -19,7 +19,11 @@ Security guarantees built into this file:
   - In symmetric mode, passphrases are sent to `gpg` over a private OS pipe
     (`--passphrase-fd`), never on the command line (invisible to `ps aux`).
   - Clean shutdown via UI "Quit Server" or Ctrl+C immediately closes the socket,
-    releases the port, wipes in-memory state, and exits cleanly.
+    releases the port, drops in-memory state, and exits cleanly.
+  - Lock sends RELOADAGENT to gpg-agent so the cached passphrase is actually
+    dropped (gpgconf --reload, the previous behaviour, only reloads config).
+  - A cold key never hangs the UI waiting for a pinentry the server cannot show:
+    decrypt uses the agent cache first, then fails with the prime command.
 
 Table of Contents:
   SECTION 1:  IMPORTS, CONSTANTS & PATHS
@@ -51,7 +55,6 @@ import re
 import secrets
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -60,7 +63,7 @@ from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 APP_NAME = "FU-LostPass"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 
 # Always bind strictly to loopback (this machine only).
 DEFAULT_HOST = "127.0.0.1"
@@ -75,6 +78,7 @@ MAX_REQUEST_BYTES = 256 * 1024
 # All paths are anchored to this script's directory so running from anywhere works.
 BASE_DIR = Path(__file__).resolve().parent
 VAULT_DIR = BASE_DIR / "vault"
+TRASH_DIR = VAULT_DIR / ".trash"  # Deleted entries are moved here, not unlinked.
 WEB_DIR = BASE_DIR / "web"
 CONFIG_FILE = BASE_DIR / "config.local.json"  # Gitignored: never committed.
 
@@ -84,6 +88,24 @@ COOKIE_NAME = "fu_lostpass_session"
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format (seconds precision)."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ensure_vault_dirs() -> None:
+    """Create vault/ and vault/.trash/ owner-only (0700): file names are metadata."""
+    for path in (VAULT_DIR, TRASH_DIR):
+        path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
+def rel_path(path: Path) -> str:
+    """Human-facing path for messages: relative to the app folder, never raw input."""
+    try:
+        return str(path.resolve().relative_to(BASE_DIR))
+    except (OSError, ValueError):
+        return path.name
 
 
 # ============================================================================
@@ -299,9 +321,13 @@ def encrypt_entry(
                 f"Vault is locked or passphrase is shorter than {MIN_PASSPHRASE_LENGTH} characters."
             )
         # AES-256 with iterated+salted S2K (SHA-512) for strong brute-force resistance.
+        # --no-symkey-cache is belt-and-braces: in our loopback call style the agent
+        # cache is not consulted (measured 2026-12-02), but if that ever changes the
+        # passphrase must not survive Lock in the agent.
         proc = _run_gpg_with_passphrase(
             [
                 "--symmetric",
+                "--no-symkey-cache",
                 "--cipher-algo",
                 "AES256",
                 "--s2k-mode",
@@ -333,21 +359,17 @@ def decrypt_entry(
     mode = config.get("mode")
 
     if mode == "keypair":
-        # Notice we intentionally do NOT pass `--batch` here so GPG's native
-        # `pinentry` dialog can prompt you for your key's MasterKey passphrase
-        # when gpg-agent doesn't already have it cached.
-        proc = subprocess.run(
-            ["gpg", "--quiet", "--decrypt"],
-            input=ciphertext,
-            capture_output=True,
-            timeout=120,
-            check=False,
-        )
+        # Never let GPG block on a prompt this process cannot show: the helper
+        # uses the agent cache first and fails fast with instructions otherwise.
+        proc = _decrypt_with_keypair(ciphertext)
     elif mode == "symmetric":
         if not passphrase:
             raise CryptoError("Vault is locked. Enter your master passphrase to unlock.")
         proc = _run_gpg_with_passphrase(
-            ["--quiet", "--decrypt"],
+            # --no-symkey-cache is defensive only: measured 2026-12-02, a wrong
+            # passphrase is rejected even without it (loopback never consults the
+            # agent cache). Kept so a future GPG change cannot resurrect the cache.
+            ["--no-symkey-cache", "--quiet", "--decrypt"],
             stdin_bytes=ciphertext,
             passphrase=passphrase,
         )
@@ -373,9 +395,28 @@ def decrypt_entry(
 
 def lock_gpg_agent() -> None:
     """
-    Ask gpg-agent to clear cached keypair passphrases on Lock / Quit.
-    Fails silently if `gpgconf` is unavailable (non-fatal).
+    Drop cached keypair passphrases from gpg-agent on Lock / Quit.
+
+    IMPORTANT: `gpgconf --reload gpg-agent` does NOT do this — it is a SIGHUP that
+    reloads configuration only, and the agent keeps serving the cached key for its
+    cache TTL (10 min per use / 2 h max by default). The command that actually
+    clears the cache is RELOADAGENT, sent through gpg-connect-agent. We fall back
+    to the SIGHUP only if gpg-connect-agent is missing.
     """
+    helper = shutil.which("gpg-connect-agent")
+    if helper:
+        try:
+            proc = subprocess.run(
+                [helper, "RELOADAGENT", "/bye"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     gpgconf = shutil.which("gpgconf")
     if not gpgconf:
         return
@@ -388,6 +429,98 @@ def lock_gpg_agent() -> None:
         )
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def _interactive_pinentry_available() -> bool:
+    """
+    True only when the server could plausibly show a real passphrase dialog.
+
+    A curses pinentry needs a controlling terminal, which a local web server does
+    not have — that is why a cold-agent decrypt used to hang until the timeout.
+    """
+    if not os.environ.get("DISPLAY"):
+        return False
+    gpgconf = shutil.which("gpgconf")
+    if not gpgconf:
+        return False
+    try:
+        proc = subprocess.run(
+            [gpgconf, "--list-options", "gpg-agent"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    for line in proc.stdout.splitlines():
+        if line.startswith("pinentry-program:"):
+            program = line.split(":", 1)[1].strip().strip('"')
+            base = os.path.basename(program).lower()
+            return bool(base) and "curses" not in base and "tty" not in base
+    return False
+
+
+def _decrypt_with_keypair(ciphertext: bytes) -> subprocess.CompletedProcess:
+    """
+    Decrypt with the user's GPG key without ever hanging on an invisible prompt.
+
+    Step 1 asks GPG to use the agent's cache only (`--pinentry-mode error`): fast,
+    no dialog, works whenever the key was primed earlier in the session.
+    Step 2 is attempted only if a graphical pinentry exists and DISPLAY is set, so
+    the agent can actually pop a dialog. Otherwise we fail immediately with the
+    exact command that primes the agent.
+    """
+    try:
+        last = subprocess.run(
+            [
+                "gpg",
+                "--batch",
+                "--yes",
+                "--no-tty",
+                "--quiet",
+                "--pinentry-mode",
+                "error",
+                "--decrypt",
+            ],
+            input=ciphertext,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if last.returncode == 0:
+            return last
+
+        if _interactive_pinentry_available():
+            last = subprocess.run(
+                ["gpg", "--quiet", "--decrypt"],
+                input=ciphertext,
+                capture_output=True,
+                timeout=90,
+                check=False,
+            )
+            if last.returncode == 0:
+                return last
+    except subprocess.TimeoutExpired:
+        raise CryptoError(
+            "GPG decryption timed out while waiting for a passphrase prompt. "
+            "Prime the agent in a terminal, then try again."
+        )
+
+    detail = " | ".join(
+        line.strip().removeprefix("gpg: ")
+        for line in last.stderr.decode("utf-8", errors="replace").splitlines()
+        if line.strip()
+    )
+    raise CryptoError(
+        "GPG key is locked: gpg-agent has no cached passphrase and this local server "
+        "cannot show a pinentry dialog. Prime the key once in a terminal with:\n"
+        "  gpg -d vault/<site>/<account>.gpg >/dev/null\n"
+        "then try again. To allow dialogs instead, put\n"
+        "  pinentry-program /usr/bin/pinentry-gnome3\n"
+        "in ~/.gnupg/gpg-agent.conf and reload the agent."
+        + (f"\n[{detail}]" if detail else "")
+    )
 
 
 # ============================================================================
@@ -445,7 +578,7 @@ def list_vault_entries(query: str = "", use_regex: bool = False) -> dict:
     Scan `vault/<site>/<account>.gpg` without decrypting anything.
     Supports plain substring search or regex (grep-style) filtering.
     """
-    VAULT_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_vault_dirs()
     entries: list[dict] = []
     regex_error: str | None = None
     pattern = None
@@ -554,9 +687,18 @@ def save_vault_entry(
     ciphertext = encrypt_entry(payload, config, passphrase=passphrase)
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target.parent, 0o700)
+    except OSError:
+        pass
     tmp_path = target.with_suffix(".gpg.tmp")
-    tmp_path.write_bytes(ciphertext)
-    os.chmod(tmp_path, 0o600)
+    # Create with 0600 from the first byte: chmod-after-write leaves a window where
+    # the file is world-readable under a permissive umask.
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, ciphertext)
+    finally:
+        os.close(fd)
     os.replace(tmp_path, target)
 
     # If the user renamed the site or account label, clean up the old `.gpg` file.
@@ -583,7 +725,7 @@ def read_vault_entry(
     """Read and decrypt a single vault entry."""
     target = safe_vault_path(site_slug, account_slug)
     if not target.exists():
-        raise FileNotFoundError(f"Entry not found: vault/{site_slug}/{account_slug}.gpg")
+        raise FileNotFoundError(f"Entry not found: {rel_path(target)}")
 
     ciphertext = target.read_bytes()
     entry = decrypt_entry(ciphertext, config, passphrase=passphrase)
@@ -596,14 +738,38 @@ def read_vault_entry(
 
 
 def delete_vault_entry(site_slug: str, account_slug: str) -> dict:
-    """Delete a single `.gpg` file and remove its site folder if now empty."""
+    """
+    Move a single `.gpg` file into `vault/.trash/<timestamp>/` instead of unlinking.
+
+    The trash lives inside vault/ but starts with a dot, so the lister skips it and
+    `.gitignore` keeps it out of backups. Deleting is therefore recoverable, which
+    matters because the encrypted file is often the only copy.
+    """
     target = safe_vault_path(site_slug, account_slug)
     if not target.exists():
-        raise FileNotFoundError(f"Entry not found: vault/{site_slug}/{account_slug}.gpg")
+        raise FileNotFoundError(f"Entry not found: {rel_path(target)}")
 
-    target.unlink()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    trash_dir = TRASH_DIR / stamp / target.parent.name
+    trash_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(trash_dir, 0o700)
+    except OSError:
+        pass
+
+    trashed = trash_dir / target.name
+    counter = 1
+    while trashed.exists():
+        trashed = trash_dir / f"{target.stem}.{counter}{target.suffix}"
+        counter += 1
+    os.replace(target, trashed)
+
     _cleanup_empty_site_dir(target.parent)
-    return {"deleted": f"vault/{target.parent.name}/{target.stem}.gpg"}
+    return {
+        "deleted": f"vault/{target.parent.name}/{target.stem}.gpg",
+        "trashed_to": rel_path(trashed),
+        "note": "Moved to vault/.trash/ — restore by moving it back if this was a mistake.",
+    }
 
 
 def _cleanup_empty_site_dir(site_dir: Path) -> None:
@@ -826,7 +992,13 @@ class AppState:
             self._symmetric_passphrase = passphrase
 
     def clear_secrets(self) -> None:
-        """Wipe in-memory passphrase and ask gpg-agent to drop cached keys."""
+        """
+        Drop the in-memory passphrase and clear gpg-agent's cached keys.
+
+        Honest limitation: a Python `str` cannot be zeroed — dropping the reference
+        only makes the value unreachable. So Lock means "no longer reachable from
+        this app and no longer cached by the agent", not "bytes scrubbed from RAM".
+        """
         with self._lock:
             self._symmetric_passphrase = None
         lock_gpg_agent()
@@ -900,6 +1072,8 @@ class LostPassHandler(SimpleHTTPRequestHandler):
         self.send_header("Pragma", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
+        # The launch URL carries ?token=...; never let a click leak it as a referrer.
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
@@ -1176,7 +1350,23 @@ class LostPassHandler(SimpleHTTPRequestHandler):
                 return
 
             # --- Delete Single Entry ---
+            # In symmetric mode a locked vault must not be able to delete: the
+            # ciphertext is usually the only copy (backups are manual).
             if path == "/api/entry/delete":
+                cfg = load_config()
+                if (
+                    cfg
+                    and cfg.get("mode") == "symmetric"
+                    and not self.state.get_passphrase()
+                ):
+                    self._send_json(
+                        {
+                            "error": "Vault is locked. Unlock it before deleting an entry.",
+                            "auth_required": True,
+                        },
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 result = delete_vault_entry(
                     site_slug=data.get("site_slug", ""),
                     account_slug=data.get("account_slug", ""),
@@ -1258,7 +1448,7 @@ def bind_local_server(
 
 def run_server(port: int = DEFAULT_PORT, open_browser: bool = True) -> int:
     """Start FU-LostPass, handle signals cleanly, and release the port on exit."""
-    VAULT_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_vault_dirs()
 
     # Create a handler subclass bound to this run's AppState.
     state = AppState(host=DEFAULT_HOST, port=port)
